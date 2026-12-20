@@ -123,21 +123,25 @@ public:
            std::shared_ptr<nixl::ucx::amSendStatus> send_status = nullptr,
            nixlBackendReqCallback *callback = nullptr) const;
 
-    /* Data access */
+    /* Data access. The callback, if not null, is called when a request in progress completes */
     [[nodiscard]] nixl_status_t
     read(uint64_t raddr,
          const nixl::ucx::rkey &rkey,
          void *laddr,
          nixlUcxMem &mem,
          size_t size,
-         nixlUcxReq &req);
+         nixlUcxReq &req,
+         ucp_send_nbx_callback_t cb = nullptr,
+         void *user_data = nullptr);
     [[nodiscard]] nixl_status_t
     write(void *laddr,
           const nixlUcxMem &mem,
           uint64_t raddr,
           const nixl::ucx::rkey &rkey,
           size_t size,
-          nixlUcxReq &req);
+          nixlUcxReq &req,
+          ucp_send_nbx_callback_t cb = nullptr,
+          void *user_data = nullptr);
     [[nodiscard]] nixl_status_t
     atomicAdd(uint64_t value, uint64_t raddr, const nixl::ucx::rkey &rkey, nixlUcxReq &req) const;
     nixl_status_t
@@ -156,12 +160,16 @@ public:
     readSgl(const ucp_dt_local_sgl_t &local,
             const ucp_dt_remote_sgl_t &remote,
             size_t count,
-            nixlUcxReq &req);
+            nixlUcxReq &req,
+            ucp_send_nbx_callback_t cb = nullptr,
+            void *user_data = nullptr);
     [[nodiscard]] nixl_status_t
     writeSgl(const ucp_dt_local_sgl_t &local,
              const ucp_dt_remote_sgl_t &remote,
              size_t count,
-             nixlUcxReq &req);
+             nixlUcxReq &req,
+             ucp_send_nbx_callback_t cb = nullptr,
+             void *user_data = nullptr);
 #endif
 
     [[nodiscard]] ucp_ep_h

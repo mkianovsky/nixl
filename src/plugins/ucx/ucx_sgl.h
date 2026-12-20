@@ -57,8 +57,13 @@ public:
     }
 
     [[nodiscard]] nixl_status_t
-    post(nixl_xfer_op_t operation, nixlUcxEp &ep, nixlUcxReq &req, size_t offset, size_t count)
-        const;
+    post(nixl_xfer_op_t operation,
+         nixlUcxEp &ep,
+         nixlUcxReq &req,
+         size_t offset,
+         size_t count,
+         ucp_send_nbx_callback_t cb = nullptr,
+         void *user_data = nullptr) const;
 
     // Adds the cost of every entry to `duration` and `err_margin`
     [[nodiscard]] nixl_status_t

@@ -154,12 +154,17 @@ sglXfer::bindRkeys(size_t worker_id, size_t offset, size_t count) {
 }
 
 nixl_status_t
-sglXfer::post(nixl_xfer_op_t operation, nixlUcxEp &ep, nixlUcxReq &req, size_t offset, size_t count)
-    const {
+sglXfer::post(nixl_xfer_op_t operation,
+              nixlUcxEp &ep,
+              nixlUcxReq &req,
+              size_t offset,
+              size_t count,
+              ucp_send_nbx_callback_t cb,
+              void *user_data) const {
     NIXL_ASSERT(offset < size_ && count <= size_ - offset);
     return operation == NIXL_WRITE ?
-        ep.writeSgl(localView(offset), remoteView(offset), count, req) :
-        ep.readSgl(localView(offset), remoteView(offset), count, req);
+        ep.writeSgl(localView(offset), remoteView(offset), count, req, cb, user_data) :
+        ep.readSgl(localView(offset), remoteView(offset), count, req, cb, user_data);
 }
 
 nixl_status_t

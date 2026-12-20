@@ -650,7 +650,8 @@ nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation,
     int_handle->init(conn, *ep);
 
     nixlUcxReq req;
-    const nixl_status_t post_ret = sgl->post(operation, *ep, req, offset, count);
+    const nixl_status_t post_ret =
+        sgl->post(operation, *ep, req, offset, count, int_handle->dataCb(), int_handle);
     if (int_handle->append(post_ret, req) != NIXL_SUCCESS) {
         return post_ret;
     }
@@ -687,6 +688,8 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
 
     nixl_status_t status = NIXL_SUCCESS;
     nixlUcxReq pending_req = nullptr;
+    // Later requests can complete immediately, so any request can be the one the handle tracks
+    const ucp_send_nbx_callback_t cb = int_handle->dataCb();
 
     for (size_t i = start_idx; i < end_idx; ++i) {
         void *laddr = (void *)local[i].addr;
@@ -700,8 +703,8 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
 
         nixlUcxReq req;
         const nixl_status_t ret = operation == NIXL_READ ?
-            ep->read(raddr, rmd->getRkey(worker_id), laddr, lmd->mem, lsize, req) :
-            ep->write(laddr, lmd->mem, raddr, rmd->getRkey(worker_id), lsize, req);
+            ep->read(raddr, rmd->getRkey(worker_id), laddr, lmd->mem, lsize, req, cb, int_handle) :
+            ep->write(laddr, lmd->mem, raddr, rmd->getRkey(worker_id), lsize, req, cb, int_handle);
 
         if (ret == NIXL_IN_PROG) {
             if (pending_req != nullptr) [[likely]] {

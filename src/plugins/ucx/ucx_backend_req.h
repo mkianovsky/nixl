@@ -48,6 +48,10 @@ public:
         NIXL_ASSERT(requests_.empty());
         conn_ = conn;
         ep_ = &ep;
+        // The previous post freed its requests, so none of their callbacks can still run
+        error_.store(NIXL_SUCCESS, std::memory_order_relaxed);
+        events_.store(0, std::memory_order_relaxed);
+        dataReq_.store(nullptr, std::memory_order_relaxed);
         if (notif_.empty()) {
             notifStatus_.reset();
         }
@@ -64,9 +68,9 @@ public:
         if (status == NIXL_IN_PROG) [[likely]] {
             requests_.push_back(req);
         } else if (status != NIXL_SUCCESS) {
-            // Error. Release all previously initiated ops and exit:
-            release();
-            return status;
+            // Earlier requests may still use the buffers: status() reports it once they complete
+            setError(status);
+            return requests_.empty() ? status : NIXL_IN_PROG;
         }
 
         return NIXL_SUCCESS;
@@ -81,12 +85,35 @@ public:
         const bool has_notif = !notif_.empty();
         NIXL_ASSERT(has_notif == (notifStatus_ != nullptr));
         const bool need_cb = has_notif || (callback_ != nullptr);
+        const nixlUcxReq data_req = requests_.empty() ? nullptr : requests_.front();
+        dataReq_.store(data_req, std::memory_order_relaxed);
+        if ((callback_ != nullptr) && (data_req == nullptr)) {
+            // No data request is in progress to complete the data event
+            completeEvent(data_event);
+        }
         const nixl_status_t status = ep_->flushEp(req, need_cb ? flushCb : nullptr, this);
+        if ((callback_ != nullptr) && (data_req != nullptr) &&
+            (ucp_request_check_status(data_req) != UCS_INPROGRESS)) {
+            // Its callback may have run before it was tracked. The flush took the worker lock
+            // that UCX holds during callbacks, so the check observes any callback that missed it.
+            completeEvent(data_event);
+        }
         if (need_cb && (status == NIXL_SUCCESS)) {
             flushCb(nullptr, UCS_OK, this);
         }
 
-        return append(status, req);
+        const nixl_status_t ret = append(status, req);
+        if ((ret == NIXL_IN_PROG) && (callback_ != nullptr)) {
+            // The flush failed to post, so the data request in progress completes the post
+            completeEvent(flush_event);
+        }
+        return ret;
+    }
+
+    // For the data requests of a post, with this handle as user data
+    [[nodiscard]] ucp_send_nbx_callback_t
+    dataCb() const noexcept {
+        return (callback_ != nullptr) ? dataCompleted : nullptr;
     }
 
     virtual void
@@ -135,42 +162,35 @@ public:
             if (notifStatus_ && (notifStatus_->load(std::memory_order_relaxed) == NIXL_IN_PROG)) {
                 worker_->progressLoop();
             }
-            return notifStatus();
+            return terminalStatus();
         }
 
         worker_->progressLoop();
 
         /* If last request is incomplete, return NIXL_IN_PROG early without
          * checking other requests */
-        nixlUcxReq req = requests_.back();
-        const nixl_status_t ret = nixl::ucx::ucsToNixlStatus(ucp_request_check_status(req));
-        if (ret == NIXL_IN_PROG) {
+        if (ucp_request_check_status(requests_.back()) == UCS_INPROGRESS) {
             return NIXL_IN_PROG;
-        } else if (ret != NIXL_SUCCESS) {
-            return checkConnection(ret);
         }
 
-        /* Last request completed successfully, all the others must be in the
-         * same state. TODO: remove extra checks? */
+        /* A failed request does not stop the others, which may still use the
+         * buffers. Report a failure only once all of them have completed. */
         size_t incomplete_reqs = 0;
-        nixl_status_t out_ret = NIXL_SUCCESS;
         for (nixlUcxReq req : requests_) {
             const nixl_status_t ret = nixl::ucx::ucsToNixlStatus(ucp_request_check_status(req));
-            if (ret == NIXL_SUCCESS) [[likely]] {
-                worker_->reqRelease(req);
-            } else if (ret == NIXL_IN_PROG) {
-                if (out_ret == NIXL_SUCCESS) {
-                    out_ret = NIXL_IN_PROG;
-                }
+            if (ret == NIXL_IN_PROG) {
                 requests_[incomplete_reqs++] = req;
-            } else {
-                // Any other ret value is ERR and will be returned
-                out_ret = checkConnection(ret);
+                continue;
             }
+
+            if (ret != NIXL_SUCCESS) {
+                setError(ret);
+            }
+            worker_->reqRelease(req);
         }
 
         requests_.resize(incomplete_reqs);
-        return (out_ret == NIXL_SUCCESS) ? notifStatus() : out_ret;
+        return (incomplete_reqs != 0) ? NIXL_IN_PROG : terminalStatus();
     }
 
     [[nodiscard]] bool
@@ -214,20 +234,74 @@ private:
     // one data request and one flush request.
     static constexpr size_t max_requests = 2;
 
+    // With a request callback, the data request and the flush each set their bit when they
+    // complete, on any thread, and the one that sets the second bit completes the post
+    static constexpr uint8_t data_event = 1;
+    static constexpr uint8_t flush_event = 2;
+
     static void
     flushCb(void *, ucs_status_t status, void *user_data) {
         const auto handle = static_cast<nixlUcxBackendReqH *>(user_data);
-        nixl_status_t result = nixl::ucx::ucsToNixlStatus(status);
-        if ((status == UCS_OK) && !handle->notif_.empty()) {
-            result = handle->sendNotif();
+        if (status != UCS_OK) {
+            handle->setError(nixl::ucx::ucsToNixlStatus(status));
+        }
+        if (handle->callback_ != nullptr) {
+            handle->completeEvent(flush_event);
+        } else if ((status == UCS_OK) && !handle->notif_.empty() && !handle->dataFailed()) {
+            // status() reports the send result from notifStatus_
+            (void)handle->sendNotif();
+        }
+    }
+
+    static void
+    dataCompleted(void *request, ucs_status_t status, void *user_data) {
+        const auto handle = static_cast<nixlUcxBackendReqH *>(user_data);
+        if (status != UCS_OK) {
+            handle->setError(nixl::ucx::ucsToNixlStatus(status));
+        }
+        // Earlier requests of the post can complete as well, so only the tracked one counts
+        if (request == handle->dataReq_.load(std::memory_order_relaxed)) {
+            handle->completeEvent(data_event);
+        }
+    }
+
+    void
+    completeEvent(uint8_t event) {
+        const uint8_t prev = events_.fetch_or(event, std::memory_order_acq_rel);
+        if ((prev | event) != (data_event | flush_event) || (prev & event)) {
+            return;
+        }
+
+        nixl_status_t result = error_.load(std::memory_order_acquire);
+        if (result != NIXL_SUCCESS) {
+            result = checkConnection(result);
+        } else if (!notif_.empty()) {
+            result = sendNotif();
             if (result == NIXL_IN_PROG) {
                 // The send callback calls the request callback
                 return;
             }
         }
-        if (handle->callback_ != nullptr) {
-            handle->callback_->completed(result);
-        }
+        callback_->completed(result);
+    }
+
+    // After a successful flush, the data request posted before it has its final status
+    [[nodiscard]] bool
+    dataFailed() const noexcept {
+        const nixlUcxReq data_req = dataReq_.load(std::memory_order_relaxed);
+        return (data_req != nullptr) && UCS_STATUS_IS_ERR(ucp_request_check_status(data_req));
+    }
+
+    void
+    setError(nixl_status_t status) noexcept {
+        nixl_status_t expected = NIXL_SUCCESS;
+        error_.compare_exchange_strong(expected, status, std::memory_order_acq_rel);
+    }
+
+    [[nodiscard]] nixl_status_t
+    terminalStatus() {
+        const nixl_status_t error = error_.load(std::memory_order_acquire);
+        return (error != NIXL_SUCCESS) ? checkConnection(error) : notifStatus();
     }
 
     [[nodiscard]] nixl_status_t
@@ -283,6 +357,13 @@ private:
     // Resolved endpoint over which data and notifications are sent.
     const nixlUcxEp *ep_ = nullptr;
     absl::InlinedVector<nixlUcxReq, max_requests> requests_;
+    // Tracked data request, null if none, which the data and flush callbacks read. It is freed
+    // only after the flush completes, under the worker lock that UCX holds during callbacks.
+    std::atomic<nixlUcxReq> dataReq_ = nullptr;
+    // First error of this post, set concurrently by UCX callbacks and the posting thread
+    std::atomic<nixl_status_t> error_ = NIXL_SUCCESS;
+    // data_event and flush_event bits of this post, with a request callback
+    std::atomic<uint8_t> events_ = 0;
     nixlUcxWorker *worker_ = nullptr;
     std::string notif_;
     // Status of the notification send, shared with that send; null without a notification.

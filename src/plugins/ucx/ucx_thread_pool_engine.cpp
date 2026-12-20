@@ -215,13 +215,18 @@ nixl_status_t
 nixlUcxChunkBackendReqH::status() {
     // Read before the shared status: a failed chunk stores its status before it decrements
     const bool last = sharedState_->pendingReqs.load() == 1;
-    // First check if entire request was cancelled or failed
+    // The requests of this chunk may still use the buffers after another chunk
+    // failed or the request was released, so they must complete first
+    const nixl_status_t ret = nixlUcxBackendReqH::status();
+    if (ret == NIXL_IN_PROG) {
+        return NIXL_IN_PROG;
+    }
+
     const nixl_status_t status = sharedState_->status.load();
     if (status != NIXL_SUCCESS) {
         return status;
     }
 
-    const nixl_status_t ret = nixlUcxBackendReqH::status();
     if ((ret != NIXL_SUCCESS) || (this != &sharedState_->chunks.front()) ||
         sharedState_->notif.empty()) {
         return ret;
@@ -581,11 +586,13 @@ nixlUcxThreadPoolEngine::sendXferRange(const nixl_xfer_op_t &operation,
 #endif
             const nixl_status_t ret = nixlUcxEngine::sendXferRange(
                 operation, local, remote, remote_agent, chunk_handle, chunk_start, chunk_end);
-            if (ret != NIXL_SUCCESS) {
-                chunk_handle->complete(ret);
-            } else {
+            // NIXL_IN_PROG: a post failed, and the chunk reports it once earlier ones complete
+            if ((ret == NIXL_SUCCESS) || (ret == NIXL_IN_PROG)) {
                 worker.getThread().addRequest(chunk_handle);
+                return NIXL_SUCCESS;
             }
+
+            chunk_handle->complete(ret);
             return ret;
         }
         catch (const std::exception &) {

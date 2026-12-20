@@ -384,6 +384,15 @@ makeSglParam(const ucp_dt_remote_sgl_t &remote, const size_t count) noexcept {
 }
 #endif
 
+void
+setCallback(ucp_request_param_t &param, ucp_send_nbx_callback_t cb, void *user_data) noexcept {
+    if (cb != nullptr) {
+        param.op_attr_mask |= UCP_OP_ATTR_FIELD_CALLBACK | UCP_OP_ATTR_FIELD_USER_DATA;
+        param.cb.send = cb;
+        param.user_data = user_data;
+    }
+}
+
 } // namespace
 
 template<nixl_xfer_op_t Op>
@@ -416,8 +425,12 @@ nixlUcxEp::read(uint64_t raddr,
                 void *laddr,
                 nixlUcxMem &mem,
                 size_t size,
-                nixlUcxReq &req) {
-    return post<NIXL_READ>(laddr, size, raddr, rkey.get(), makeContigParam(mem.memh), req);
+                nixlUcxReq &req,
+                ucp_send_nbx_callback_t cb,
+                void *user_data) {
+    ucp_request_param_t param = makeContigParam(mem.memh);
+    setCallback(param, cb, user_data);
+    return post<NIXL_READ>(laddr, size, raddr, rkey.get(), param, req);
 }
 
 nixl_status_t
@@ -426,8 +439,12 @@ nixlUcxEp::write(void *laddr,
                  uint64_t raddr,
                  const nixl::ucx::rkey &rkey,
                  size_t size,
-                 nixlUcxReq &req) {
-    return post<NIXL_WRITE>(laddr, size, raddr, rkey.get(), makeContigParam(mem.memh), req);
+                 nixlUcxReq &req,
+                 ucp_send_nbx_callback_t cb,
+                 void *user_data) {
+    ucp_request_param_t param = makeContigParam(mem.memh);
+    setCallback(param, cb, user_data);
+    return post<NIXL_WRITE>(laddr, size, raddr, rkey.get(), param, req);
 }
 
 nixl_status_t
@@ -482,12 +499,7 @@ nixlUcxEp::flushEp(nixlUcxReq &req, ucp_send_nbx_callback_t cb, void *user_data)
     ucp_request_param_t param;
 
     param.op_attr_mask = 0;
-    if (cb != nullptr) {
-        param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK | UCP_OP_ATTR_FIELD_USER_DATA;
-        param.cb.send = cb;
-        param.user_data = user_data;
-    }
-
+    setCallback(param, cb, user_data);
     return completeRequest(ucp_ep_flush_nbx(eph_, &param), req);
 }
 
@@ -496,18 +508,24 @@ nixl_status_t
 nixlUcxEp::readSgl(const ucp_dt_local_sgl_t &local,
                    const ucp_dt_remote_sgl_t &remote,
                    const size_t count,
-                   nixlUcxReq &req) {
-    return post<NIXL_READ>(
-        &local, count, UCP_REMOTE_ADDR_INVALID, UCP_RKEY_INVALID, makeSglParam(remote, count), req);
+                   nixlUcxReq &req,
+                   ucp_send_nbx_callback_t cb,
+                   void *user_data) {
+    ucp_request_param_t param = makeSglParam(remote, count);
+    setCallback(param, cb, user_data);
+    return post<NIXL_READ>(&local, count, UCP_REMOTE_ADDR_INVALID, UCP_RKEY_INVALID, param, req);
 }
 
 nixl_status_t
 nixlUcxEp::writeSgl(const ucp_dt_local_sgl_t &local,
                     const ucp_dt_remote_sgl_t &remote,
                     const size_t count,
-                    nixlUcxReq &req) {
-    return post<NIXL_WRITE>(
-        &local, count, UCP_REMOTE_ADDR_INVALID, UCP_RKEY_INVALID, makeSglParam(remote, count), req);
+                    nixlUcxReq &req,
+                    ucp_send_nbx_callback_t cb,
+                    void *user_data) {
+    ucp_request_param_t param = makeSglParam(remote, count);
+    setCallback(param, cb, user_data);
+    return post<NIXL_WRITE>(&local, count, UCP_REMOTE_ADDR_INVALID, UCP_RKEY_INVALID, param, req);
 }
 #endif
 
